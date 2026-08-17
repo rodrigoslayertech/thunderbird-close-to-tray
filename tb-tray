@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""A tray icon for Thunderbird on Linux that actually does something.
+
+This exists because Thunderbird 153's native Linux tray icon is inert: its impl
+of ksni::Tray in rust/sys_tray/src/linux/system_tray.rs defines only
+id/title/status/icon_name/menu, with no activate(), and its only menu item is
+Quit. This helper publishes its own StatusNotifierItem and talks to Thunderbird
+through trigger files in the profile directory, which are read by thunderbird.cfg
+(installed as an AutoConfig script).
+
+  left click    -> toggle hide/show (starts Thunderbird if it is not running)
+  middle click  -> really quit Thunderbird
+
+Requires python3-dbus and python3-gobject.
+"""
+import glob
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+
+import dbus
+import dbus.service
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+
+IFACE = "org.kde.StatusNotifierItem"
+TB_ROOT = os.path.expanduser("~/.thunderbird")
+LIB_CANDIDATES = (
+    "/usr/lib64/thunderbird",
+    "/usr/lib/thunderbird",
+    "/opt/thunderbird",
+)
+ICON_RELPATH = "chrome/icons/default/default256.png"
+
+
+def thunderbird_libdir():
+    for path in LIB_CANDIDATES:
+        if os.path.exists(os.path.join(path, "libxul.so")):
+            return path
+    return None
+
+
+LIBDIR = thunderbird_libdir()
+ICON = os.path.join(LIBDIR, ICON_RELPATH) if LIBDIR else None
+TB_BIN = shutil.which("thunderbird")
+
+
+def profile_dir():
+    """Resolve the active profile: the Default from installs.ini first, then the
+    Default=1 entry in profiles.ini, then the first *.default-release."""
+    installs = os.path.join(TB_ROOT, "installs.ini")
+    if os.path.exists(installs):
+        with open(installs, encoding="utf-8", errors="replace") as fh:
+            match = re.search(r"^Default=(.+)$", fh.read(), re.M)
+        if match:
+            path = os.path.join(TB_ROOT, match.group(1).strip())
+            if os.path.isdir(path):
+                return path
+
+    profiles = os.path.join(TB_ROOT, "profiles.ini")
+    if os.path.exists(profiles):
+        with open(profiles, encoding="utf-8", errors="replace") as fh:
+            blocks = fh.read().split("\n[")
+        for block in blocks:
+            if "Default=1" in block:
+                match = re.search(r"^Path=(.+)$", block, re.M)
+                if match:
+                    path = os.path.join(TB_ROOT, match.group(1).strip())
+                    if os.path.isdir(path):
+                        return path
+
+    candidates = sorted(glob.glob(os.path.join(TB_ROOT, "*.default-release")))
+    return candidates[0] if candidates else None
+
+
+def thunderbird_running():
+    if not LIBDIR:
+        return False
+    return (
+        subprocess.run(
+            ["pgrep", "-f", f"^{LIBDIR}/thunderbird"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+        == 0
+    )
+
+
+def trigger(name):
+    """Create the trigger file that thunderbird.cfg consumes on its next poll."""
+    prof = profile_dir()
+    if not prof:
+        print("Thunderbird profile not found", file=sys.stderr)
+        return False
+    try:
+        open(os.path.join(prof, name), "w").close()
+        return True
+    except OSError as exc:
+        print(f"failed to write trigger {name}: {exc}", file=sys.stderr)
+        return False
+
+
+def watch_signals(loop):
+    """Quit cleanly on SIGINT/SIGTERM, across pygobject versions."""
+    try:
+        from gi.repository import GLibUnix
+
+        add = GLibUnix.signal_add
+    except ImportError:
+        add = GLib.unix_signal_add
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        add(GLib.PRIORITY_DEFAULT, sig, loop.quit)
+
+
+class TrayItem(dbus.service.Object):
+    def __init__(self, bus):
+        super().__init__(bus, "/StatusNotifierItem")
+        self.props = dbus.Dictionary(
+            {
+                "Category": dbus.String("ApplicationStatus"),
+                "Id": dbus.String("thunderbird-tray"),
+                "Title": dbus.String("Thunderbird"),
+                "Status": dbus.String("Active"),
+                "IconName": dbus.String(ICON),
+                "IconThemePath": dbus.String(""),
+                "AttentionIconName": dbus.String(""),
+                "OverlayIconName": dbus.String(""),
+                "ItemIsMenu": dbus.Boolean(False),
+                "Menu": dbus.ObjectPath("/NO_DBUSMENU"),
+                "WindowId": dbus.Int32(0),
+            },
+            signature="sv",
+        )
+
+    @dbus.service.method(
+        "org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v"
+    )
+    def Get(self, iface, prop):
+        return self.props.get(prop, dbus.String(""))
+
+    @dbus.service.method(
+        "org.freedesktop.DBus.Properties", in_signature="s", out_signature="a{sv}"
+    )
+    def GetAll(self, iface):
+        return self.props
+
+    @dbus.service.method(IFACE, in_signature="ii", out_signature="")
+    def Activate(self, x, y):
+        if thunderbird_running():
+            trigger("closetotray.toggle")
+        elif TB_BIN:
+            subprocess.Popen(
+                [TB_BIN],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+
+    @dbus.service.method(IFACE, in_signature="ii", out_signature="")
+    def SecondaryActivate(self, x, y):
+        if thunderbird_running():
+            trigger("closetotray.quit")
+
+    @dbus.service.method(IFACE, in_signature="is", out_signature="")
+    def Scroll(self, delta, orientation):
+        pass
+
+    @dbus.service.signal(IFACE, signature="")
+    def NewIcon(self):
+        pass
+
+
+def main():
+    if not LIBDIR:
+        print(
+            "Thunderbird installation not found in " + ", ".join(LIB_CANDIDATES),
+            file=sys.stderr,
+        )
+        return 1
+    if not os.path.exists(ICON):
+        print(f"icon not found: {ICON}", file=sys.stderr)
+        return 1
+
+    DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    TrayItem(bus)
+
+    try:
+        watcher = bus.get_object(
+            "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher"
+        )
+        watcher.RegisterStatusNotifierItem(
+            bus.get_unique_name(),
+            dbus_interface="org.kde.StatusNotifierWatcher",
+        )
+    except dbus.DBusException as exc:
+        print(f"could not register with the tray: {exc}", file=sys.stderr)
+        return 1
+
+    loop = GLib.MainLoop()
+    watch_signals(loop)
+    print(
+        f"tb-tray registered ({bus.get_unique_name()}), "
+        f"libdir={LIBDIR}, profile={profile_dir()}",
+        flush=True,
+    )
+    loop.run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
